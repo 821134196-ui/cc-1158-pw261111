@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>入口限流 vs 主动溢写 — 策略对比</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-1: #fcfcfb;
+  --page: #f9f9f7;
+  --text-primary: #0b0b0b;
+  --text-secondary: #52514e;
+  --text-muted: #898781;
+  --gridline: #e1e0d9;
+  --baseline: #c3c2b7;
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --border: rgba(11,11,11,0.10);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-1: #1a1a19;
+    --page: #0d0d0d;
+    --text-primary: #f0efec;
+    --text-secondary: #c3c2b7;
+    --text-muted: #898781;
+    --gridline: #2c2c2a;
+    --baseline: #383835;
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --border: rgba(255,255,255,0.10);
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --surface-1: #1a1a19;
+  --page: #0d0d0d;
+  --text-primary: #f0efec;
+  --text-secondary: #c3c2b7;
+  --text-muted: #898781;
+  --gridline: #2c2c2a;
+  --baseline: #383835;
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --border: rgba(255,255,255,0.10);
+}
+body { margin: 0; background: var(--page); }
+.viz-root {
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  max-width: 720px; margin: 0 auto; padding: 24px 16px 40px;
+  color: var(--text-primary);
+}
+h1 { font-size: 18px; margin: 0 0 4px; }
+.subtitle { color: var(--text-secondary); font-size: 13px; margin: 0 0 16px; }
+.toolbar { display: flex; justify-content: space-between; align-items: center;
+  margin-bottom: 8px; }
+.legend { display: flex; gap: 16px; font-size: 13px;
+  color: var(--text-secondary); }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.swatch.s1 { background: var(--series-1); }
+.swatch.s2 { background: var(--series-2); }
+button {
+  font: inherit; font-size: 12px; color: var(--text-secondary);
+  background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 10px; cursor: pointer;
+}
+.panel-card { background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px; margin-bottom: 16px; }
+.panel { width: 100%; height: auto; display: block; }
+.panel-title { font-size: 14px; font-weight: 600; fill: var(--text-primary); }
+.gridline { stroke: var(--gridline); stroke-width: 1; }
+.baseline { stroke: var(--baseline); stroke-width: 1; }
+.tick { font-size: 11px; fill: var(--text-muted);
+  font-variant-numeric: tabular-nums; }
+.xtick { font-size: 12px; fill: var(--text-secondary); }
+.cap { font-size: 11px; fill: var(--text-primary);
+  font-variant-numeric: tabular-nums; }
+.bar.s1 { fill: var(--series-1); }
+.bar.s2 { fill: var(--series-2); }
+.viz-root[data-texture="on"] .bar.s1 { fill: url(#tex-s1); }
+.viz-root[data-texture="on"] .bar.s2 { fill: url(#tex-s2); }
+.hit { fill: transparent; outline: none; }
+.hit:focus { stroke: var(--text-muted); stroke-width: 1; }
+#tooltip {
+  position: absolute; pointer-events: none; display: none;
+  background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: 6px;
+  padding: 6px 10px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+  max-width: 260px;
+}
+#tooltip .val { font-weight: 600; }
+details { background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 12px; }
+summary { cursor: pointer; font-size: 13px; color: var(--text-secondary); }
+table { border-collapse: collapse; width: 100%; margin-top: 8px;
+  font-size: 12px; }
+th, td { text-align: left; padding: 4px 8px;
+  border-bottom: 1px solid var(--gridline); }
+td.num { font-variant-numeric: tabular-nums; text-align: right; }
+th { color: var(--text-secondary); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="viz-root" id="viz">
+  <h1>入口限流 vs 主动溢写</h1>
+  <p class="subtitle">固定负载 · 磁盘写满+消费者断开同时注入 · 崩溃恢复后按原序交付 —
+    数据见 REPORT.md</p>
+  <div class="toolbar">
+    <div class="legend"><span class="legend-item"><span class="swatch s1"></span>入口限流 reactive</span><span class="legend-item"><span class="swatch s2"></span>主动溢写 proactive</span></div>
+    <button id="texture-toggle" type="button"
+      aria-pressed="false">纹理(色觉辅助)</button>
+  </div>
+  <div class="panel-card"><svg viewBox="0 0 660 300" role="img" aria-label="可确认数量(条)" class="panel"><text x="64" y="24" class="panel-title">可确认数量(条)</text><line x1="64" y1="240.0" x2="624" y2="240.0" class="gridline"/><text x="56" y="244.0" class="tick" text-anchor="end">0</text><line x1="64" y1="160.0" x2="624" y2="160.0" class="gridline"/><text x="56" y="164.0" class="tick" text-anchor="end">1,000</text><line x1="64" y1="80.0" x2="624" y2="80.0" class="gridline"/><text x="56" y="84.0" class="tick" text-anchor="end">2,000</text><line x1="64" y1="240" x2="624" y2="240" class="baseline"/><path d="M136.33333333333331,240 L136.33333333333331,72.80000000000001 Q136.33333333333331,68.80000000000001 140.33333333333331,68.80000000000001 L152.33333333333331,68.80000000000001 Q156.33333333333331,68.80000000000001 156.33333333333331,72.80000000000001 L156.33333333333331,240 Z" class="bar s1" role="img" aria-label="已确认 入口限流 reactive 2,140"/><text x="146.3" y="62.8" class="cap" text-anchor="middle">2,140</text><rect x="134.3" y="50.8" width="24" height="191.2" class="hit" tabindex="0" data-tip="已确认 入口限流 reactive 2,140" data-tx="146.3" data-ty="68.8"/><path d="M158.33333333333331,240 L158.33333333333331,58.39999999999998 Q158.33333333333331,54.39999999999998 162.33333333333331,54.39999999999998 L174.33333333333331,54.39999999999998 Q178.33333333333331,54.39999999999998 178.33333333333331,58.39999999999998 L178.33333333333331,240 Z" class="bar s2" role="img" aria-label="已确认 主动溢写 proactive 2,320"/><text x="168.3" y="48.4" class="cap" text-anchor="middle">2,320</text><rect x="156.3" y="40.0" width="24" height="205.6" class="hit" tabindex="0" data-tip="已确认 主动溢写 proactive 2,320" data-tx="168.3" data-ty="54.4"/><text x="157.3" y="258" class="xtick" text-anchor="middle">已确认</text><path d="M323.0,240 L323.0,202.96 Q323.0,198.96 327.0,198.96 L339.0,198.96 Q343.0,198.96 343.0,202.96 L343.0,240 Z" class="bar s1" role="img" aria-label="过期未确认 入口限流 reactive 513"/><text x="333.0" y="193.0" class="cap" text-anchor="middle">513</text><rect x="321.0" y="181.0" width="24" height="61.0" class="hit" tabindex="0" data-tip="过期未确认 入口限流 reactive 513" data-tx="333.0" data-ty="199.0"/><path d="M345.0,240 L345.0,217.35999999999999 Q345.0,213.35999999999999 349.0,213.35999999999999 L361.0,213.35999999999999 Q365.0,213.35999999999999 365.0,217.35999999999999 L365.0,240 Z" class="bar s2" role="img" aria-label="过期未确认 主动溢写 proactive 333"/><text x="355.0" y="207.4" class="cap" text-anchor="middle">333</text><rect x="343.0" y="195.4" width="24" height="46.6" class="hit" tabindex="0" data-tip="过期未确认 主动溢写 proactive 333" data-tx="355.0" data-ty="213.4"/><text x="344.0" y="258" class="xtick" text-anchor="middle">过期未确认</text><path d="M509.66666666666663,240 L509.66666666666663,223.68 Q509.66666666666663,219.68 513.6666666666666,219.68 L525.6666666666666,219.68 Q529.6666666666666,219.68 529.6666666666666,223.68 L529.6666666666666,240 Z" class="bar s1" role="img" aria-label="故障窗口内确认 入口限流 reactive 254"/><text x="519.7" y="213.7" class="cap" text-anchor="middle">254</text><rect x="507.7" y="201.7" width="24" height="40.3" class="hit" tabindex="0" data-tip="故障窗口内确认 入口限流 reactive 254" data-tx="519.7" data-ty="219.7"/><path d="M531.6666666666666,240 L531.6666666666666,210.56 Q531.6666666666666,206.56 535.6666666666666,206.56 L547.6666666666666,206.56 Q551.6666666666666,206.56 551.6666666666666,210.56 L551.6666666666666,240 Z" class="bar s2" role="img" aria-label="故障窗口内确认 主动溢写 proactive 418"/><text x="541.7" y="200.6" class="cap" text-anchor="middle">418</text><rect x="529.7" y="188.6" width="24" height="53.4" class="hit" tabindex="0" data-tip="故障窗口内确认 主动溢写 proactive 418" data-tx="541.7" data-ty="206.6"/><text x="530.7" y="258" class="xtick" text-anchor="middle">故障窗口内确认</text></svg>
+<svg viewBox="0 0 660 300" role="img" aria-label="故障前大消息入队延迟(ms)" class="panel"><text x="64" y="24" class="panel-title">故障前大消息入队延迟(ms)</text><line x1="64" y1="240.0" x2="624" y2="240.0" class="gridline"/><text x="56" y="244.0" class="tick" text-anchor="end">0</text><line x1="64" y1="177.5" x2="624" y2="177.5" class="gridline"/><text x="56" y="181.5" class="tick" text-anchor="end">50</text><line x1="64" y1="115.0" x2="624" y2="115.0" class="gridline"/><text x="56" y="119.0" class="tick" text-anchor="end">100</text><line x1="64" y1="52.5" x2="624" y2="52.5" class="gridline"/><text x="56" y="56.5" class="tick" text-anchor="end">150</text><line x1="64" y1="240" x2="624" y2="240" class="baseline"/><path d="M183.0,240 L183.0,181.5 Q183.0,177.5 187.0,177.5 L199.0,177.5 Q203.0,177.5 203.0,181.5 L203.0,240 Z" class="bar s1" role="img" aria-label="p50 入口限流 reactive 50.0"/><text x="193.0" y="171.5" class="cap" text-anchor="middle">50.0</text><rect x="181.0" y="159.5" width="24" height="82.5" class="hit" tabindex="0" data-tip="p50 入口限流 reactive 50.0" data-tx="193.0" data-ty="177.5"/><path d="M205.0,240 L205.0,233.525 Q205.0,229.525 209.0,229.525 L221.0,229.525 Q225.0,229.525 225.0,233.525 L225.0,240 Z" class="bar s2" role="img" aria-label="p50 主动溢写 proactive 8.4"/><text x="215.0" y="223.5" class="cap" text-anchor="middle">8.4</text><rect x="203.0" y="211.5" width="24" height="30.5" class="hit" tabindex="0" data-tip="p50 主动溢写 proactive 8.4" data-tx="215.0" data-ty="229.5"/><text x="204.0" y="258" class="xtick" text-anchor="middle">p50</text><path d="M463.0,240 L463.0,57.24999999999997 Q463.0,53.24999999999997 467.0,53.24999999999997 L479.0,53.24999999999997 Q483.0,53.24999999999997 483.0,57.24999999999997 L483.0,240 Z" class="bar s1" role="img" aria-label="p95 入口限流 reactive 149.4"/><text x="473.0" y="47.2" class="cap" text-anchor="middle">149.4</text><rect x="461.0" y="40.0" width="24" height="206.8" class="hit" tabindex="0" data-tip="p95 入口限流 reactive 149.4" data-tx="473.0" data-ty="53.2"/><path d="M485.0,240 L485.0,112.73749999999998 Q485.0,108.73749999999998 489.0,108.73749999999998 L501.0,108.73749999999998 Q505.0,108.73749999999998 505.0,112.73749999999998 L505.0,240 Z" class="bar s2" role="img" aria-label="p95 主动溢写 proactive 105.0"/><text x="495.0" y="102.7" class="cap" text-anchor="middle">105.0</text><rect x="483.0" y="90.7" width="24" height="151.3" class="hit" tabindex="0" data-tip="p95 主动溢写 proactive 105.0" data-tx="495.0" data-ty="108.7"/><text x="484.0" y="258" class="xtick" text-anchor="middle">p95</text></svg>
+<svg viewBox="0 0 660 300" role="img" aria-label="回收账(MiB)" class="panel"><text x="64" y="24" class="panel-title">回收账(MiB)</text><line x1="64" y1="240.0" x2="624" y2="240.0" class="gridline"/><text x="56" y="244.0" class="tick" text-anchor="end">0</text><line x1="64" y1="156.7" x2="624" y2="156.7" class="gridline"/><text x="56" y="160.7" class="tick" text-anchor="end">10</text><line x1="64" y1="73.3" x2="624" y2="73.3" class="gridline"/><text x="56" y="77.3" class="tick" text-anchor="end">20</text><line x1="64" y1="240" x2="624" y2="240" class="baseline"/><path d="M183.0,240 L183.0,73.82397874196369 Q183.0,69.82397874196369 187.0,69.82397874196369 L199.0,69.82397874196369 Q203.0,69.82397874196369 203.0,73.82397874196369 L203.0,240 Z" class="bar s1" role="img" aria-label="溢写总量 入口限流 reactive 20.4"/><text x="193.0" y="63.8" class="cap" text-anchor="middle">20.4</text><rect x="181.0" y="51.8" width="24" height="190.2" class="hit" tabindex="0" data-tip="溢写总量 入口限流 reactive 20.4" data-tx="193.0" data-ty="69.8"/><path d="M205.0,240 L205.0,66.4368890126546 Q205.0,62.4368890126546 209.0,62.4368890126546 L221.0,62.4368890126546 Q225.0,62.4368890126546 225.0,66.4368890126546 L225.0,240 Z" class="bar s2" role="img" aria-label="溢写总量 主动溢写 proactive 21.3"/><text x="215.0" y="56.4" class="cap" text-anchor="middle">21.3</text><rect x="203.0" y="44.4" width="24" height="197.6" class="hit" tabindex="0" data-tip="溢写总量 主动溢写 proactive 21.3" data-tx="215.0" data-ty="62.4"/><text x="204.0" y="258" class="xtick" text-anchor="middle">溢写总量</text><path d="M463.0,240 L463.0,166.09165891011557 Q463.0,162.09165891011557 467.0,162.09165891011557 L479.0,162.09165891011557 Q483.0,162.09165891011557 483.0,166.09165891011557 L483.0,240 Z" class="bar s1" role="img" aria-label="磁盘峰值 入口限流 reactive 9.3"/><text x="473.0" y="156.1" class="cap" text-anchor="middle">9.3</text><rect x="461.0" y="144.1" width="24" height="97.9" class="hit" tabindex="0" data-tip="磁盘峰值 入口限流 reactive 9.3" data-tx="473.0" data-ty="162.1"/><path d="M485.0,240 L485.0,155.6281270980835 Q485.0,151.6281270980835 489.0,151.6281270980835 L501.0,151.6281270980835 Q505.0,151.6281270980835 505.0,155.6281270980835 L505.0,240 Z" class="bar s2" role="img" aria-label="磁盘峰值 主动溢写 proactive 10.6"/><text x="495.0" y="145.6" class="cap" text-anchor="middle">10.6</text><rect x="483.0" y="133.6" width="24" height="108.4" class="hit" tabindex="0" data-tip="磁盘峰值 主动溢写 proactive 10.6" data-tx="495.0" data-ty="151.6"/><text x="484.0" y="258" class="xtick" text-anchor="middle">磁盘峰值</text></svg></div>
+  <details>
+    <summary>表格视图(全部数值)</summary>
+    <table>
+      <thead><tr><th>图</th><th>组</th><th>策略</th><th>值</th></tr></thead>
+      <tbody>
+<tr><td>可确认数量(条)</td><td>已确认</td><td>入口限流 reactive</td><td class="num">2,140</td></tr>
+<tr><td>可确认数量(条)</td><td>已确认</td><td>主动溢写 proactive</td><td class="num">2,320</td></tr>
+<tr><td>可确认数量(条)</td><td>过期未确认</td><td>入口限流 reactive</td><td class="num">513</td></tr>
+<tr><td>可确认数量(条)</td><td>过期未确认</td><td>主动溢写 proactive</td><td class="num">333</td></tr>
+<tr><td>可确认数量(条)</td><td>故障窗口内确认</td><td>入口限流 reactive</td><td class="num">254</td></tr>
+<tr><td>可确认数量(条)</td><td>故障窗口内确认</td><td>主动溢写 proactive</td><td class="num">418</td></tr>
+<tr><td>故障前大消息入队延迟(ms)</td><td>p50</td><td>入口限流 reactive</td><td class="num">50.0</td></tr>
+<tr><td>故障前大消息入队延迟(ms)</td><td>p50</td><td>主动溢写 proactive</td><td class="num">8.4</td></tr>
+<tr><td>故障前大消息入队延迟(ms)</td><td>p95</td><td>入口限流 reactive</td><td class="num">149.4</td></tr>
+<tr><td>故障前大消息入队延迟(ms)</td><td>p95</td><td>主动溢写 proactive</td><td class="num">105.0</td></tr>
+<tr><td>回收账(MiB)</td><td>溢写总量</td><td>入口限流 reactive</td><td class="num">20.4</td></tr>
+<tr><td>回收账(MiB)</td><td>溢写总量</td><td>主动溢写 proactive</td><td class="num">21.3</td></tr>
+<tr><td>回收账(MiB)</td><td>磁盘峰值</td><td>入口限流 reactive</td><td class="num">9.3</td></tr>
+<tr><td>回收账(MiB)</td><td>磁盘峰值</td><td>主动溢写 proactive</td><td class="num">10.6</td></tr>
+      </tbody>
+    </table>
+  </details>
+  <p class="subtitle" style="margin-top:12px">
+    <code>{&quot;generated_by&quot;: &quot;tools/render_chart.py&quot;, &quot;metrics&quot;: {&quot;confirmed&quot;: {&quot;reactive&quot;: 2140, &quot;proactive&quot;: 2320}, &quot;expired&quot;: {&quot;reactive&quot;: 513, &quot;proactive&quot;: 333}, &quot;fault_window_confirmed&quot;: {&quot;reactive&quot;: 254, &quot;proactive&quot;: 418}, &quot;prefault_large_p50_ms&quot;: {&quot;reactive&quot;: 50.0, &quot;proactive&quot;: 8.38}, &quot;prefault_large_p95_ms&quot;: {&quot;reactive&quot;: 149.4, &quot;proactive&quot;: 105.01}, &quot;spilled_mib&quot;: {&quot;reactive&quot;: 20.421122550964355, &quot;proactive&quot;: 21.307573318481445}, &quot;disk_peak_mib&quot;: {&quot;reactive&quot;: 9.349000930786133, &quot;proactive&quot;: 10.60462474822998}}}</code></p>
+</div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <pattern id="tex-s1" width="6" height="6" patternUnits="userSpaceOnUse"
+             patternTransform="rotate(45)">
+      <rect width="6" height="6" fill="var(--series-1)"/>
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#184f95" stroke-width="1.5"/>
+    </pattern>
+    <pattern id="tex-s2" width="6" height="6" patternUnits="userSpaceOnUse"
+             patternTransform="rotate(135)">
+      <rect width="6" height="6" fill="var(--series-2)"/>
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#a03f16" stroke-width="1.5"/>
+    </pattern>
+  </defs>
+</svg>
+<div id="tooltip" role="status"></div>
+<script>
+(function () {
+  var viz = document.getElementById('viz');
+  var tip = document.getElementById('tooltip');
+  function show(el) {
+    tip.textContent = el.getAttribute('data-tip');
+    tip.style.display = 'block';
+    var host = viz.getBoundingClientRect();
+    var x = parseFloat(el.getAttribute('data-tx'));
+    var y = parseFloat(el.getAttribute('data-ty'));
+    var card = el.closest('svg').getBoundingClientRect();
+    var panel = el.closest('svg');
+    var scale = card.width / panel.viewBox.baseVal.width;
+    tip.style.left = (card.left - host.left + x * scale - 40 + window.scrollX) + 'px';
+    tip.style.top = (card.top - host.top + y * scale - 48 + window.scrollY) + 'px';
+  }
+  function hide() { tip.style.display = 'none'; }
+  Array.prototype.forEach.call(document.querySelectorAll('.hit'), function (el) {
+    el.addEventListener('pointerenter', function () { show(el); });
+    el.addEventListener('pointerleave', hide);
+    el.addEventListener('focus', function () { show(el); });
+    el.addEventListener('blur', hide);
+  });
+  var toggle = document.getElementById('texture-toggle');
+  toggle.addEventListener('click', function () {
+    var on = viz.getAttribute('data-texture') === 'on';
+    viz.setAttribute('data-texture', on ? 'off' : 'on');
+    toggle.setAttribute('aria-pressed', String(!on));
+  });
+})();
+</script>
+</body>
+</html>
